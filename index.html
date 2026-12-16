@@ -36,7 +36,7 @@
   <script type="application/ld+json">
   {"@context":"https://schema.org","@type":"WebApplication","name":"webCut","url":"https://video.cpuck.com/","description":"网页端视频剪辑、画面裁剪、字幕编辑、音频提取及视频导出工具。","applicationCategory":"MultimediaApplication","operatingSystem":"Web Browser","inLanguage":"zh-CN","isAccessibleForFree":true}
   </script>
-  <link rel="stylesheet" href="./style.css?v=20261018-ad-inside-preview" />
+  <link rel="stylesheet" href="./style.css?v=20261216-scrub" />
   <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-1964437526797765" crossorigin="anonymous"></script>
 </head>
 <body>
@@ -62,7 +62,7 @@
 
   <main class="workspace">
     <section class="center-panel preview-panel">
-      <div id="stage" class="preview-wrap stage">
+      <div id="stage" title="滚轮逐帧 · Shift+滚轮跳 1 秒" class="preview-wrap stage">
         <video id="previewVideo" playsinline></video>
         <div id="overlayLayer" class="overlay-layer"></div>
         <div id="emptyPreview" class="empty-preview">打开视频 / 音频开始剪辑</div>
@@ -97,7 +97,7 @@
     <div class="editbar">
       <button id="splitBtn">✂ 分割</button><button id="deleteClipBtn">删除片段</button><button id="undoBtn">撤销</button><span class="divider"></span>
       <button id="zoomOutBtn">−</button><input id="zoomRange" class="zoom-range" type="range" min="20" max="240" value="90"><button id="zoomInBtn">＋</button><button id="fitTimelineBtn">适合窗口</button><span id="zoomLabel" class="zoom-label">90px/s</span>
-      <span class="hint">Ctrl+滚轮缩放 · Space 播放 · S 分割 · Delete 删除 · ←/→逐帧</span>
+      <span class="hint">拖动选帧 · 滚轮逐帧 · Shift+滚轮跳 1 秒 · Ctrl+滚轮缩放</span>
     </div>
     <div id="timeline" class="timeline"><div id="timelineInner" class="timeline-inner">
       <div id="ruler" class="ruler"></div>

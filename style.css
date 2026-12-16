@@ -56,3 +56,10 @@ dialog{border:none;border-radius:12px;padding:0;box-shadow:0 25px 70px #0003;max
 body:not(.webcut-has-media) .preview-wrap:has(.webcut-ad:not([hidden])) .empty-preview{top:18%;transform:translateY(-50%)}
 body.webcut-has-media .webcut-ad,body:has(#timelineInner .tl-clip) .webcut-ad,.webcut-ad[hidden]{display:none!important}
 @media(max-width:900px){.webcut-ad{height:min(110px,40%)}body:not(.webcut-has-media) .preview-wrap:has(.webcut-ad:not([hidden])) .empty-preview{top:23%}}
+
+/* Timeline pointer navigation */
+.ruler-lane,#videoLane,#videoAudioLane,.tl-clip.video,.tl-clip.derived{cursor:crosshair;user-select:none;touch-action:pan-y}
+.tl-clip.video:hover,.tl-clip.derived:hover{box-shadow:inset 0 0 0 2px #61c4ff}
+.tl-clip.video:hover .trim-handle,.tl-clip.video.selected .trim-handle{background:#ffffff66}
+.seek-guide{position:absolute;inset-block:0;width:1px;background:#6957ce88;pointer-events:none;z-index:21}
+.seek-guide span{position:sticky;top:3px;display:block;width:76px;padding:4px 0;border-radius:5px;background:#312856;color:white;text-align:center;font:12px/16px monospace}
