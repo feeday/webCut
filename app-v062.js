@@ -80,7 +80,7 @@
   function drawWaveforms(){document.querySelectorAll('[data-derived] .clip-wave').forEach(canvas=>{const c=state.videos.find(x=>x.id===canvas.closest('[data-derived]').dataset.derived),a=assetById(c?.assetId);if(a){queueWaveform(a);if(a.peaks)drawCanvas(canvas,a,c);}});els.audioLane.querySelectorAll('.clip-wave').forEach(canvas=>{const node=canvas.closest('[data-id]'),c=state.audios.find(x=>x.id===node.dataset.id),a=assetById(c?.assetId);if(a){queueWaveform(a);if(a.peaks)drawCanvas(canvas,a,c);}});}
   function drawCanvas(canvas,a,c){if(!a.peaks||!canvas.isConnected)return;const r=canvas.getBoundingClientRect();if(r.width<2)return;const dpr=devicePixelRatio||1;canvas.width=Math.round(r.width*dpr);canvas.height=Math.round(r.height*dpr);const g=canvas.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,r.width,r.height);g.strokeStyle='#7158d3';g.beginPath();const p0=Math.floor((a.duration?c.in/a.duration:0)*a.peaks.length),p1=Math.max(p0+1,Math.ceil((a.duration?c.out/a.duration:1)*a.peaks.length));for(let x=0;x<r.width;x++){const pi=Math.min(p1-1,p0+Math.floor(x/Math.max(1,r.width)*(p1-p0))),p=a.peaks[pi]||[0,0],mid=r.height/2;g.moveTo(x,mid+p[0]*mid*.86);g.lineTo(x,mid+p[1]*mid*.86);}g.stroke();}
 
-  function updatePlayheadUI(){els.playhead.style.left=`${HEADER_W+state.playhead*state.zoom}px`;els.timeText.textContent=`${fmt(state.playhead)} / ${fmt(projectDuration())}`;}
+  function updatePlayheadUI(){els.playhead.style.transform=`translateX(${HEADER_W+state.playhead*state.zoom}px)`;els.timeText.textContent=`${fmt(state.playhead)} / ${fmt(projectDuration())}`;}
   // The lane's viewport rect already includes horizontal scrolling.
   function timeAt(x){
     return clamp((x-els.videoLane.getBoundingClientRect().left)/state.zoom,0,projectDuration());
@@ -108,32 +108,67 @@
     guideLabel.textContent=fmt(t);
     guideLabel.style.transform='translateX('+(clamp(x-38,els.timeline.scrollLeft+HEADER_W,els.timeline.scrollLeft+els.timeline.clientWidth-80)-x)+'px)';
   }
-  const scrubArea='.ruler-lane,#videoLane,#videoAudioLane';
-  let scrubId=null;
-  function scrub(x){
-    const t=timeAt(x);
-    seekTo(t);
+  const grip=document.createElement('div');
+  grip.className='playhead-grip';
+  grip.title='拖动播放头';
+  els.playhead.append(grip);
+  const scrubArea='.playhead-grip,.ruler-lane,#videoLane,#videoAudioLane';
+  let scrubId=null, scrubFrame=0, scrubX=0, gripOffset=0;
+  let previewPending=false;
+
+  // Keep the cursor independent of the decoder. Only the newest time matters.
+  function previewScrub(){
+    if(scrubId===null || !previewPending || els.previewVideo.seeking)return;
+    previewPending=false;
+    syncPreview(state.playhead,false);
+  }
+  els.previewVideo.addEventListener('seeked',previewScrub);
+  function paintScrub(){
+    scrubFrame=0;
+    const t=timeAt(scrubX-gripOffset);
+    state.playhead=t;
+    updatePlayheadUI();
     selectVideoAt(t);
     showTime(t);
+    previewPending=true;
+    previewScrub();
   }
   els.timelineInner.addEventListener('pointerdown',e=>{
-    if(e.button!==0 || !e.isPrimary || !e.target.closest(scrubArea) || e.target.closest('.trim-handle'))return;
+    if(scrubId!==null || e.button!==0 || !e.isPrimary || !e.target.closest(scrubArea) || e.target.closest('.trim-handle'))return;
     e.preventDefault();
     scrubId=e.pointerId;
+    scrubX=e.clientX;
+    gripOffset=e.target===grip?scrubX-els.playhead.getBoundingClientRect().left:0;
     els.timelineInner.setPointerCapture(scrubId);
+    els.timelineInner.classList.add('scrubbing');
     stopPlayback();
-    scrub(e.clientX);
+    paintScrub();
   });
   els.timelineInner.addEventListener('pointermove',e=>{
     if(scrubId!==null){
-      if(e.pointerId===scrubId)scrub(e.clientX);
+      if(e.pointerId!==scrubId)return;
+      scrubX=e.clientX;
+      if(!scrubFrame)scrubFrame=requestAnimationFrame(paintScrub);
     }else if(e.pointerType==='mouse' && !e.buttons && e.target.closest(scrubArea) && !e.target.closest('.trim-handle')){
       showTime(timeAt(e.clientX));
     }else guide.hidden=true;
   });
-  els.timelineInner.addEventListener('lostpointercapture',e=>{
-    if(e.pointerId===scrubId){scrubId=null;guide.hidden=true;}
-  });
+  function finishScrub(e){
+    if(e.pointerId!==scrubId)return;
+    if(e.type==='pointerup')scrubX=e.clientX;
+    cancelAnimationFrame(scrubFrame);
+    scrubFrame=0;
+    scrubId=null;
+    previewPending=false;
+    guide.hidden=true;
+    els.timelineInner.classList.remove('scrubbing');
+    const t=timeAt(scrubX-gripOffset);
+    seekTo(t);
+    selectVideoAt(t);
+  }
+  for(const type of ['pointerup','pointercancel','lostpointercapture']){
+    els.timelineInner.addEventListener(type,finishScrub);
+  }
   els.timelineInner.onpointerleave=()=>guide.hidden=true;
   els.timeline.onscroll=()=>guide.hidden=true;
   els.timelineInner.onclick=e=>{
