@@ -26,7 +26,7 @@
   function assetById(id){return state.assets.find(a=>a.id===id)||null;}
   function baseName(a){return (a?.file?.name||'webCut').replace(/\.[^.]+$/,'');}
   function videoDuration(){return state.videos.reduce((m,c)=>Math.max(m,c.start+c.duration),0);}
-  function projectDuration(){let d=videoDuration();for(const c of state.images)d=Math.max(d,c.start+c.duration);for(const c of state.audios)d=Math.max(d,c.start+c.duration);for(const s of state.subtitles)d=Math.max(d,s.end);return Math.max(.1,d);}
+  function projectDuration(){let d=videoDuration();for(const c of state.images)d=Math.max(d,c.start+c.duration);for(const c of state.audios)d=Math.max(d,c.start+c.duration);for(const s of state.subtitles)d=Math.max(d,s.end);return d>0?d:.1;}
   function findClip(id){for(const kind of ['videos','images','audios']){const clip=state[kind].find(c=>c.id===id);if(clip)return{kind,clip};}return null;}
   function selectedClip(){return state.selected?findClip(state.selected.id):null;}
   function isAudioFile(file){return !!file&&((file.type||'').startsWith('audio/')||AUDIO_EXT.test(file.name||''));}
@@ -35,7 +35,7 @@
 
   async function metadata(file,kind,url){if(kind==='image')return await new Promise(r=>{const i=new Image();i.onload=()=>r({duration:IMAGE_DEFAULT_DURATION,width:i.naturalWidth||0,height:i.naturalHeight||0});i.onerror=()=>r({duration:IMAGE_DEFAULT_DURATION,width:0,height:0});i.src=url;});const tag=document.createElement(kind==='audio'?'audio':'video');tag.preload='metadata';tag.src=url;return await new Promise(r=>{const done=()=>{tag.removeEventListener('loadedmetadata',done);tag.removeEventListener('error',done);r({duration:Number.isFinite(tag.duration)?tag.duration:0,width:tag.videoWidth||0,height:tag.videoHeight||0});};tag.addEventListener('loadedmetadata',done);tag.addEventListener('error',done);tag.load();});}
   // Read only MP4 box headers and timing fields, skipping mdat and large sample tables.
-  async function sourceRate(file){
+  async function sourceRate(file,asset){
     async function box(parent,type){
       for(let p=parent.start,i=0;p+8<=parent.end && i<256;i++){
         const h=new DataView(await file.slice(p,p+16).arrayBuffer());
@@ -64,7 +64,16 @@
         const timing=await read(await box(table,'stts'));
         if(timing.getUint32(4)!==1)return; // variable frame duration
         const rate=scale/timing.getUint32(12);
-        if(rate>=1 && rate<=240)return +rate.toFixed(6);
+        const samples=timing.getUint32(8);
+        if(samples && rate>=1 && rate<=240){
+          if(asset){
+            if(Math.abs(samples/rate-asset.duration)>.1)return;
+            asset.frames=samples;
+            asset.fps=rate;
+            asset.duration=samples/rate;
+          }
+          return rate;
+        }
       }
     }catch{} // Non-MP4, fragmented or incomplete metadata: keep project setting.
   }
@@ -73,13 +82,33 @@
   els.fpsInput.title='逐帧定位与转码帧率，默认跟随首个可识别的恒定帧率 MP4，可手动修改';
   els.fpsInput.addEventListener('input',()=>{fpsEdited=true;});
   function projectRate(){return clamp(Number(els.fpsInput.value)||30,1,240);}
-  function frameTarget(direction){
-    const fps=projectRate(), pos=state.playhead*fps;
-    return (direction>0?Math.floor(pos+1e-7)+1:Math.ceil(pos-1e-7)-1)/fps;
+  function clipRate(c){return assetById(c.assetId)?.fps || projectRate();}
+  function frameCount(a){return a.frames || Math.max(1,Math.round(a.duration*(a.fps||projectRate())));}
+  function setEdge(c,edge,value){
+    const a=assetById(c.assetId), rate=clipRate(c);
+    let first=Math.round(c.in*rate), end=Math.round(c.out*rate);
+    if(edge==='in')first=clamp(Math.round(value*rate),0,end-1);
+    else end=clamp(Math.round(value*rate),first+1,frameCount(a));
+    c.in=first/rate;
+    c.out=end/rate;
+    c.duration=(end-first)/rate;
   }
-  async function makeAsset(file,kind){const url=URL.createObjectURL(file),m=await metadata(file,kind,url),a={id:uid('asset'),file,kind,url,duration:m.duration||0,width:m.width||0,height:m.height||0,peaks:null,hasAudio:kind==='audio'?true:null,wavePending:false};if(kind==='video' && !state.videos.length && !fpsEdited){
-      const rate=await sourceRate(file);
-      if(rate && !fpsEdited)els.fpsInput.value=rate;
+  function snapVideo(t){
+    const c=activeVideo(t);
+    if(!c)return t;
+    const rate=clipRate(c);
+    return c.start+Math.min(c.duration,Math.round((t-c.start)*rate)/rate);
+  }
+  function frameTarget(direction){
+    const t=state.playhead;
+    const c=direction<0?activeVideo(t-1e-7):activeVideo(t);
+    const fps=c?clipRate(c):projectRate(), base=c?.start||0, pos=(t-base)*fps;
+    const n=direction>0?Math.floor(pos+1e-7)+1:Math.ceil(pos-1e-7)-1;
+    return c?base+clamp(n/fps,0,c.duration):base+n/fps;
+  }
+  async function makeAsset(file,kind){const url=URL.createObjectURL(file),m=await metadata(file,kind,url),a={id:uid('asset'),file,kind,url,duration:m.duration||0,width:m.width||0,height:m.height||0,peaks:null,hasAudio:kind==='audio'?true:null,wavePending:false};if(kind==='video'){
+      const rate=await sourceRate(file,a);
+      if(rate && !state.videos.length && !fpsEdited)els.fpsInput.value=+rate.toFixed(6);
     }
     state.assets.push(a);return a;}
   function clearProject(){stopPlayback();clearQueue();previousClip=null;if(!fpsEdited)els.fpsInput.value=30;for(const a of state.assets)try{URL.revokeObjectURL(a.url)}catch{};state.assets=[];state.videos=[];state.images=[];state.audios=[];state.subtitles=[];state.selected=null;state.playhead=0;state.activeVideoAssetId=null;els.previewVideo.removeAttribute('src');els.previewVideo.load();for(const el of state.externalAudioEls.values())el.remove();state.externalAudioEls.clear();for(const el of state.overlayEls.values())el.remove();state.overlayEls.clear();}
@@ -98,8 +127,48 @@
   async function ensurePeaks(a){if(a.peaks)return a.peaks;const C=window.AudioContext||window.webkitAudioContext;if(!C)return null;let ctx=new C();try{const arr=await a.file.arrayBuffer();let decoded;try{decoded=await ctx.decodeAudioData(arr.slice(0));}catch{try{await ctx.close();}catch{};const wav=await extractWav(a);ctx=new C();decoded=await ctx.decodeAudioData(wav.slice(0));}const data=decoded.getChannelData(0),bins=1600,step=Math.max(1,Math.floor(data.length/bins)),peaks=[];for(let i=0;i<bins;i++){let mn=1,mx=-1;const st=i*step,en=Math.min(data.length,st+step);for(let j=st;j<en;j++){const v=data[j];if(v<mn)mn=v;if(v>mx)mx=v;}peaks.push([mn===1?0:mn,mx===-1?0:mx]);}a.peaks=peaks;a.hasAudio=true;return peaks;}catch(err){a.hasAudio=false;return null;}finally{try{await ctx.close();}catch{}}}
   async function extractWav(a){const ff=await getFFmpeg(),input=`wave_${a.id}.${ext(a.file)}`,out=`wave_${a.id}.wav`;await safeDelete(ff,input);await safeDelete(ff,out);await ff.writeFile(input,new Uint8Array(await a.file.arrayBuffer()));const rc=await ff.exec(['-hide_banner','-loglevel','error','-i',input,'-vn','-ac','1','-ar','16000','-c:a','pcm_s16le',out]);if(rc!==0)throw new Error('没有可解码音频');const d=await ff.readFile(out);return d.buffer.slice(d.byteOffset,d.byteOffset+d.byteLength);}
 
-  function renderInspector(){const f=selectedClip();if(!f){els.inspectorEmpty.classList.remove('hidden');els.inspectorContent.classList.add('hidden');return;}const c=f.clip,a=assetById(c.assetId);els.inspectorEmpty.classList.add('hidden');els.inspectorContent.classList.remove('hidden');els.fileName.textContent=(a?.file?.name||'-')+(c.crop?` · 已裁剪 ${c.crop.width}×${c.crop.height}`:'');els.clipTrack.textContent=f.kind==='videos'?'视频':f.kind==='images'?'图像覆盖':'音频';els.clipStart.value=c.start.toFixed(3);els.clipDuration.value=c.duration.toFixed(3);els.clipIn.value=c.in.toFixed(3);els.clipOut.value=c.out.toFixed(3);els.clipVolume.value=Math.round((c.volume??1)*100);els.clipOpacity.value=Math.round((c.opacity??1)*100);els.imageFields.classList.toggle('hidden',f.kind!=='images');document.querySelector('.audio-only-field')?.classList.toggle('hidden',f.kind==='images');document.querySelector('.visual-only')?.classList.toggle('hidden',f.kind!=='images');if(f.kind==='images'){els.imageX.value=c.x;els.imageY.value=c.y;els.imageScale.value=c.scale;}els.clipStart.disabled=f.kind==='videos';}
-  function applyField(field){const f=selectedClip();if(!f)return;snapshot();const c=f.clip,a=assetById(c.assetId);if(field==='start'&&f.kind!=='videos')c.start=Math.max(0,Number(els.clipStart.value)||0);if(field==='in')c.in=clamp(Number(els.clipIn.value)||0,0,Math.max(0,c.out-.02));if(field==='out')c.out=a.kind==='image'?Math.max(c.in+.02,Number(els.clipOut.value)||c.out):clamp(Number(els.clipOut.value)||c.out,c.in+.02,a.duration||c.out);if(field==='duration'){const d=Math.max(.05,Number(els.clipDuration.value)||c.duration);c.duration=a.kind==='image'?d:Math.min(d,Math.max(.05,(a.duration||c.out)-c.in));c.out=c.in+c.duration;}else if(['in','out'].includes(field))c.duration=Math.max(.05,c.out-c.in);if(field==='volume')c.volume=clamp((Number(els.clipVolume.value)||0)/100,0,2);if(field==='opacity')c.opacity=clamp((Number(els.clipOpacity.value)||0)/100,0,1);if(field==='x')c.x=clamp(Number(els.imageX.value)||50,0,100);if(field==='y')c.y=clamp(Number(els.imageY.value)||50,0,100);if(field==='scale')c.scale=clamp(Number(els.imageScale.value)||35,1,200);if(f.kind==='videos')reflowVideos();renderAll();}
+  const frameFields=document.createElement('div');
+  frameFields.className='field grid2';
+  frameFields.innerHTML='<label>首帧（从 1 开始）<input type="number" min="1" step="1"></label><label>末帧（含该帧）<input type="number" min="1" step="1"></label>';
+  els.clipOut.closest('.field').after(frameFields);
+  const [firstInput,lastInput]=frameFields.querySelectorAll('input');
+  function showFrames(f){
+    const visible=f?.kind==='videos';
+    frameFields.style.display=visible?'':'none';
+    if(!visible)return;
+    const c=f.clip, a=assetById(c.assetId), rate=clipRate(c);
+    firstInput.parentElement.firstChild.textContent=a.fps?'首帧（从 1 开始）':'估算首帧（从 1 开始）';
+    firstInput.value=Math.round(c.in*rate)+1;
+    lastInput.value=Math.round(c.out*rate);
+    firstInput.max=lastInput.value;
+    lastInput.min=firstInput.value;
+    lastInput.max=frameCount(a);
+    frameFields.title=a.fps?'原素材帧号，包含首尾帧':'未识别恒定帧率，按项目 FPS 估算';
+  }
+  function editEdge(c,edge,value){
+    stopPlayback();
+    setEdge(c,edge,value);
+    reflowVideos();
+    state.playhead=c.start+(edge==='in'?0:Math.max(0,c.duration-1/clipRate(c)));
+    renderAll();
+  }
+  for(const input of [firstInput,lastInput])input.onchange=()=>{
+    const f=selectedClip();
+    if(f?.kind!=='videos' || !Number.isInteger(input.valueAsNumber) || !input.validity.valid){
+      showFrames(f);return;
+    }
+    snapshot();
+    const first=input===firstInput;
+    editEdge(f.clip,first?'in':'out',(input.valueAsNumber-(first?1:0))/clipRate(f.clip));
+  };
+  function renderInspector(){const f=selectedClip();showFrames(f);if(!f){els.inspectorEmpty.classList.remove('hidden');els.inspectorContent.classList.add('hidden');return;}const c=f.clip,a=assetById(c.assetId);els.inspectorEmpty.classList.add('hidden');els.inspectorContent.classList.remove('hidden');els.fileName.textContent=(a?.file?.name||'-')+(c.crop?` · 已裁剪 ${c.crop.width}×${c.crop.height}`:'');els.clipTrack.textContent=f.kind==='videos'?'视频':f.kind==='images'?'图像覆盖':'音频';els.clipStart.value=c.start.toFixed(3);els.clipDuration.value=c.duration.toFixed(3);els.clipIn.value=c.in.toFixed(3);els.clipOut.value=c.out.toFixed(3);els.clipVolume.value=Math.round((c.volume??1)*100);els.clipOpacity.value=Math.round((c.opacity??1)*100);els.imageFields.classList.toggle('hidden',f.kind!=='images');document.querySelector('.audio-only-field')?.classList.toggle('hidden',f.kind==='images');document.querySelector('.visual-only')?.classList.toggle('hidden',f.kind!=='images');if(f.kind==='images'){els.imageX.value=c.x;els.imageY.value=c.y;els.imageScale.value=c.scale;}els.clipStart.disabled=f.kind==='videos';}
+  function applyField(field){const f=selectedClip();if(!f)return;snapshot();const c=f.clip,a=assetById(c.assetId);if(f.kind==='videos' && ['in','out','duration'].includes(field)){
+      const value=field==='in'?els.clipIn.valueAsNumber:field==='out'?els.clipOut.valueAsNumber:c.in+els.clipDuration.valueAsNumber;
+      if(Number.isFinite(value))editEdge(c,field,value);
+      else renderInspector();
+      return;
+    }
+    if(field==='start'&&f.kind!=='videos')c.start=Math.max(0,Number(els.clipStart.value)||0);if(field==='in')c.in=clamp(Number(els.clipIn.value)||0,0,Math.max(0,c.out-.02));if(field==='out')c.out=a.kind==='image'?Math.max(c.in+.02,Number(els.clipOut.value)||c.out):clamp(Number(els.clipOut.value)||c.out,c.in+.02,a.duration||c.out);if(field==='duration'){const d=Math.max(.05,Number(els.clipDuration.value)||c.duration);c.duration=a.kind==='image'?d:Math.min(d,Math.max(.05,(a.duration||c.out)-c.in));c.out=c.in+c.duration;}else if(['in','out'].includes(field))c.duration=Math.max(.05,c.out-c.in);if(field==='volume')c.volume=clamp((Number(els.clipVolume.value)||0)/100,0,2);if(field==='opacity')c.opacity=clamp((Number(els.clipOpacity.value)||0)/100,0,1);if(field==='x')c.x=clamp(Number(els.imageX.value)||50,0,100);if(field==='y')c.y=clamp(Number(els.imageY.value)||50,0,100);if(field==='scale')c.scale=clamp(Number(els.imageScale.value)||35,1,200);if(f.kind==='videos')reflowVideos();renderAll();}
   els.clipStart.onchange=()=>applyField('start');els.clipIn.onchange=()=>applyField('in');els.clipOut.onchange=()=>applyField('out');els.clipDuration.onchange=()=>applyField('duration');els.clipVolume.onchange=()=>applyField('volume');els.clipOpacity.onchange=()=>applyField('opacity');els.imageX.onchange=()=>applyField('x');els.imageY.onchange=()=>applyField('y');els.imageScale.onchange=()=>applyField('scale');
 
   function laneWidth(){return Math.max(900,Math.ceil(projectDuration()*state.zoom)+80)}
@@ -123,11 +192,18 @@
       };
     }
   }
-  function startDrag(e,node){e.preventDefault();e.stopPropagation();const kind=node.dataset.kind==='video'?'videos':node.dataset.kind==='image'?'images':'audios',c=state[kind].find(x=>x.id===node.dataset.id);if(!c)return;state.selected={kind,id:c.id};snapshot();const x0=e.clientX,orig={start:c.start,in:c.in,out:c.out,duration:c.duration},a=assetById(c.assetId),mode=e.target.dataset.handle||'move';const move=ev=>{const dt=(ev.clientX-x0)/state.zoom;if(mode==='move'){if(kind!=='videos')c.start=Math.max(0,orig.start+dt);}else if(mode==='left'){let d=Math.max(dt,-orig.in);d=Math.min(d,orig.duration-.05);if(kind!=='videos')c.start=Math.max(0,orig.start+d);c.in=orig.in+d;c.duration=orig.duration-d;c.out=c.in+c.duration;}else{let dur=Math.max(.05,orig.duration+dt);if(a.kind!=='image')dur=Math.min(dur,Math.max(.05,(a.duration||orig.out)-orig.in));c.duration=dur;c.out=c.in+dur;}if(kind==='videos')reflowVideos();renderTimeline();renderInspector();syncPreview(state.playhead,false);};const up=()=>window.removeEventListener('pointermove',move);window.addEventListener('pointermove',move);window.addEventListener('pointerup',up,{once:true});}
+  function startDrag(e,node){e.preventDefault();e.stopPropagation();const kind=node.dataset.kind==='video'?'videos':node.dataset.kind==='image'?'images':'audios',c=state[kind].find(x=>x.id===node.dataset.id);if(!c)return;state.selected={kind,id:c.id};snapshot();const x0=e.clientX,orig={start:c.start,in:c.in,out:c.out,duration:c.duration},a=assetById(c.assetId),mode=e.target.dataset.handle||'move';const move=ev=>{const dt=(ev.clientX-x0)/state.zoom;if(kind==='videos' && mode!=='move'){
+      stopPlayback();
+      const left=mode==='left';
+      setEdge(c,left?'in':'out',(left?orig.in:orig.out)+dt);
+      state.playhead=c.start+(left?0:Math.max(0,c.duration-1/clipRate(c)));
+    }else if(mode==='move'){if(kind!=='videos')c.start=Math.max(0,orig.start+dt);}else if(mode==='left'){let d=Math.max(dt,-orig.in);d=Math.min(d,orig.duration-.05);if(kind!=='videos')c.start=Math.max(0,orig.start+d);c.in=orig.in+d;c.duration=orig.duration-d;c.out=c.in+c.duration;}else{let dur=Math.max(.05,orig.duration+dt);if(a.kind!=='image')dur=Math.min(dur,Math.max(.05,(a.duration||orig.out)-orig.in));c.duration=dur;c.out=c.in+dur;}if(kind==='videos')reflowVideos();renderTimeline();renderInspector();syncPreview(state.playhead,false);};const up=()=>window.removeEventListener('pointermove',move);window.addEventListener('pointermove',move);window.addEventListener('pointerup',up,{once:true});}
   function drawWaveforms(){document.querySelectorAll('[data-derived] .clip-wave').forEach(canvas=>{const c=state.videos.find(x=>x.id===canvas.closest('[data-derived]').dataset.derived),a=assetById(c?.assetId);if(a){queueWaveform(a);if(a.peaks)drawCanvas(canvas,a,c);}});els.audioLane.querySelectorAll('.clip-wave').forEach(canvas=>{const node=canvas.closest('[data-id]'),c=state.audios.find(x=>x.id===node.dataset.id),a=assetById(c?.assetId);if(a){queueWaveform(a);if(a.peaks)drawCanvas(canvas,a,c);}});}
   function drawCanvas(canvas,a,c){if(!a.peaks||!canvas.isConnected)return;const r=canvas.getBoundingClientRect();if(r.width<2)return;const dpr=devicePixelRatio||1;canvas.width=Math.round(r.width*dpr);canvas.height=Math.round(r.height*dpr);const g=canvas.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,r.width,r.height);g.strokeStyle='#7158d3';g.beginPath();const p0=Math.floor((a.duration?c.in/a.duration:0)*a.peaks.length),p1=Math.max(p0+1,Math.ceil((a.duration?c.out/a.duration:1)*a.peaks.length));for(let x=0;x<r.width;x++){const pi=Math.min(p1-1,p0+Math.floor(x/Math.max(1,r.width)*(p1-p0))),p=a.peaks[pi]||[0,0],mid=r.height/2;g.moveTo(x,mid+p[0]*mid*.86);g.lineTo(x,mid+p[1]*mid*.86);}g.stroke();}
 
-  function updatePlayheadUI(){els.playhead.style.transform=`translateX(${HEADER_W+state.playhead*state.zoom}px)`;els.timeText.textContent=`${fmt(state.playhead)} / ${fmt(projectDuration())}`;}
+  function updatePlayheadUI(){els.playhead.style.transform=`translateX(${HEADER_W+state.playhead*state.zoom}px)`;const c=activeVideo(state.playhead);
+    const suffix=c?` · ${assetById(c.assetId).fps?'':'约'}第${Math.floor((c.in+state.playhead-c.start)*clipRate(c)+1e-7)+1}帧`:'';
+    els.timeText.textContent=`${fmt(state.playhead)} / ${fmt(projectDuration())}${suffix}`;}
   // The lane's viewport rect already includes horizontal scrolling.
   function timeAt(x){
     return clamp((x-els.videoLane.getBoundingClientRect().left)/state.zoom,0,projectDuration());
@@ -172,7 +248,7 @@
   els.previewVideo.addEventListener('seeked',previewScrub);
   function paintScrub(){
     scrubFrame=0;
-    const t=timeAt(scrubX-gripOffset);
+    const t=snapVideo(timeAt(scrubX-gripOffset));
     state.playhead=t;
     updatePlayheadUI();
     selectVideoAt(t);
@@ -209,7 +285,7 @@
     previewPending=false;
     guide.hidden=true;
     els.timelineInner.classList.remove('scrubbing');
-    const t=timeAt(scrubX-gripOffset);
+    const t=snapVideo(timeAt(scrubX-gripOffset));
     seekTo(t);
     selectVideoAt(t);
   }
@@ -252,7 +328,17 @@
     if(x<HEADER_W || x>els.timeline.clientWidth-8)els.timeline.scrollLeft+=x-(HEADER_W+els.timeline.clientWidth)/2;
   }
   for(const surface of [els.stage,els.timeline])surface.addEventListener('wheel',navigateWheel,{passive:false});
-  function splitSelected(){const f=selectedClip();if(!f)return;const c=f.clip,t=state.playhead;if(t<=c.start+.02||t>=c.start+c.duration-.02)return;snapshot();const off=t-c.start,right={...c,id:uid('clip'),start:t,in:c.in+off,duration:c.duration-off,out:c.out};c.duration=off;c.out=c.in+off;state[f.kind].splice(state[f.kind].indexOf(c)+1,0,right);if(f.kind==='videos')reflowVideos();state.selected={kind:f.kind,id:right.id};renderAll();}
+  function splitSelected(){
+    let f=selectedClip();
+    const active=activeVideo(state.playhead);
+    if(active && (!f || f.kind==='videos'))f={clip:active,kind:'videos'};
+    if(!f)return;
+    const c=f.clip,isVideo=f.kind==='videos',t=isVideo?snapVideo(state.playhead):state.playhead;
+    const margin=isVideo ? .5/clipRate(c) : .02;
+    if(t<=c.start+margin||t>=c.start+c.duration-margin)return;
+    snapshot();
+    if(isVideo){stopPlayback();state.playhead=t;}
+    const off=t-c.start,right={...c,id:uid('clip'),start:t,in:c.in+off,duration:c.duration-off,out:c.out};c.duration=off;c.out=c.in+off;state[f.kind].splice(state[f.kind].indexOf(c)+1,0,right);if(f.kind==='videos')reflowVideos();state.selected={kind:f.kind,id:right.id};renderAll();}
   function deleteSelected(){const f=selectedClip();if(!f)return;snapshot();state[f.kind]=state[f.kind].filter(c=>c.id!==f.clip.id);if(f.kind==='videos')reflowVideos();state.selected=null;seekTo(Math.min(state.playhead,projectDuration()));renderAll();}
   els.splitBtn.onclick=splitSelected;els.deleteClipBtn.onclick=deleteSelected;els.undoBtn.onclick=undo;
 
@@ -311,7 +397,9 @@
         state.activeVideoAssetId=a.id;
       }
       const video=els.previewVideo;
-      const local=clamp(c.in+t-c.start,c.in,Math.max(c.in,c.out-.0001));
+      const rate=clipRate(c);
+      const offset=play?t-c.start:(Math.floor((t-c.start)*rate+1e-7)+.5)/rate;
+      const local=clamp(c.in+offset,c.in,Math.max(c.in,c.out-(play ? .0001:.5/rate)));
       const tolerance=!play ? .0001 : cut ? (prepared ? 1/projectRate() : .0001) : .12;
       if((!play || cut || !video.seeking) && Math.abs(video.currentTime-local)>tolerance){
         try{video.currentTime=local;}catch{}
@@ -371,7 +459,7 @@
       if(type==='audio'){
         let format=els.exportFormat.value;
         if(format==='original'){
-          if(!state.videos.length&&state.audios.length===1){const c=state.audios[0],a=assetById(c.assetId);if(c.start<=.001&&c.in<=.001&&Math.abs(c.out-a.duration)<.02&&Math.abs(c.volume-1)<.001){downloadBlob(a.file,`${baseName(a)}_cut.${ext(a.file)}`);els.exportStatus.textContent='导出完成（原始音频，无重编码）';return;}}
+          if(!state.videos.length&&state.audios.length===1){const c=state.audios[0],a=assetById(c.assetId);if(c.start<=.001&&c.in<1e-9&&Math.abs(c.out-a.duration)<1e-9&&Math.abs(c.volume-1)<.001){downloadBlob(a.file,`${baseName(a)}_cut.${ext(a.file)}`);els.exportStatus.textContent='导出完成（原始音频，无重编码）';return;}}
           format=preferredAudioFormat();
         }
         els.exportStatus.textContent='正在导出音频…';const r=await renderAudioOnly(format,false);downloadBlob(new Blob([r.data.buffer]),`webCut_export.${format}`);els.exportStatus.textContent='导出完成';return;
@@ -379,7 +467,7 @@
       if(!state.videos.length)throw new Error('视频导出需要至少一个视频片段');
       let format=els.exportFormat.value;if(format==='original')format='mp4';const W=Math.max(2,Math.round((Number(els.canvasWidth.value)||1920)/2)*2),H=Math.max(2,Math.round((Number(els.canvasHeight.value)||1080)/2)*2),fit=els.fitMode.value;
       const burn=document.getElementById('burnSubtitles').checked&&state.subtitles.some(s=>s.end>0&&s.start<videoDuration()&&s.text.trim());
-      if(!burn&&state.videos.length===1&&!state.images.length&&!state.audios.length&&els.exportFormat.value==='original'&&fit==='contain'){const c=state.videos[0],a=assetById(c.assetId);if(!c.crop&&c.in<=.001&&Math.abs(c.out-a.duration)<.02&&W===a.width&&H===a.height){downloadBlob(a.file,`${baseName(a)}_cut.${ext(a.file)}`);els.exportStatus.textContent='导出完成（原始视频）';return;}}
+      if(!burn&&state.videos.length===1&&!state.images.length&&!state.audios.length&&els.exportFormat.value==='original'&&fit==='contain'){const c=state.videos[0],a=assetById(c.assetId);if(!c.crop&&c.in<1e-9&&Math.abs(c.out-a.duration)<1e-9&&W===a.width&&H===a.height){downloadBlob(a.file,`${baseName(a)}_cut.${ext(a.file)}`);els.exportStatus.textContent='导出完成（原始视频）';return;}}
       els.exportStatus.textContent='正在加载 FFmpeg…';const ff=await getFFmpeg(),used=[...new Set([...state.videos.map(c=>c.assetId),...state.images.map(c=>c.assetId),...state.audios.map(c=>c.assetId)])].map(assetById),index=new Map(),args=[];
       for(let i=0;i<used.length;i++){const a=used[i],name=`in_${i}.${ext(a.file)}`;await safeDelete(ff,name);await ff.writeFile(name,new Uint8Array(await a.file.arrayBuffer()));index.set(a.id,i);if(a.kind==='image')args.push('-loop','1');args.push('-i',name);}
       const filters=[],vLabs=[],fps=projectRate();
@@ -389,11 +477,15 @@
         const c=state.videos[i],a=assetById(c.assetId),idx=index.get(a.id),lab=`v${i}`;
         const end=Math.round((c.start+c.duration)*fps);
         const count=end-frames;
-        if(count<=0)continue;
+        if(count<=0)throw new Error(`第 ${i+1} 段短于一个输出帧，请提高 FPS 或延长片段`);
         frames=end;
         const scale=fit==='cover'?`scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H}`:`scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:black`;
         const crop=window.WebCutCrop.filter(c.crop,a.width,a.height);
-        filters.push(`[${idx}:v]trim=start=${c.in.toFixed(9)}:end=${c.out.toFixed(9)},setpts=PTS-STARTPTS,${crop}${scale},setsar=1,fps=${fps}:round=near:eof_action=pass,tpad=stop_mode=clone:stop=1,trim=end_frame=${count},setpts=N/(${fps}*TB)[${lab}]`);
+        const first=Math.round(c.in*a.fps),last=Math.round(c.out*a.fps);
+        const trim=a.fps?`trim=start_frame=${first}:end_frame=${last}`:`trim=start=${c.in.toFixed(9)}:end=${c.out.toFixed(9)}`;
+        const convert=a.fps && Math.abs(fps-a.fps)<1e-6 && last-first===count
+          ? '' : `fps=${fps}:round=near:eof_action=pass,tpad=stop_mode=clone:stop=1,trim=end_frame=${count},`;
+        filters.push(`[${idx}:v]${trim},setpts=PTS-STARTPTS,${crop}${scale},setsar=1,${convert}settb=expr=1/${fps},setpts=N[${lab}]`);
         vLabs.push(lab);
       }
       if(!frames)throw new Error('时间轴不足一帧，请提高 FPS 或延长片段');
